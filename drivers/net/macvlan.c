@@ -275,7 +275,7 @@ static unsigned int mc_hash(const struct macvlan_dev *vlan,
 static void macvlan_broadcast(struct sk_buff *skb,
 			      const struct macvlan_port *port,
 			      struct net_device *src,
-			      enum macvlan_mode mode)
+			      enum macvlan_mode mode, bool hb_only)
 {
 	const struct ethhdr *eth = eth_hdr(skb);
 	const struct macvlan_dev *vlan;
@@ -289,6 +289,8 @@ static void macvlan_broadcast(struct sk_buff *skb,
 
 	hash_for_each_rcu(port->vlan_hash, i, vlan, hlist) {
 		if (vlan->dev == src || !(READ_ONCE(vlan->mode) & mode))
+			continue;
+		if (hb_only && !macvlan_hostbridge(vlan))
 			continue;
 
 		hash = mc_hash(vlan, eth->h_dest);
@@ -316,12 +318,12 @@ static void macvlan_multicast_rx(const struct macvlan_port *port,
 				  MACVLAN_MODE_PRIVATE |
 				  MACVLAN_MODE_VEPA    |
 				  MACVLAN_MODE_PASSTHRU|
-				  MACVLAN_MODE_BRIDGE);
+				  MACVLAN_MODE_BRIDGE, false);
 	else if (READ_ONCE(src->mode) == MACVLAN_MODE_VEPA)
 		/* flood to everyone except source */
 		macvlan_broadcast(skb, port, src->dev,
 				  MACVLAN_MODE_VEPA |
-				  MACVLAN_MODE_BRIDGE);
+				  MACVLAN_MODE_BRIDGE, false);
 	else
 		/*
 		 * Flood to VEPA and bridge ports. We cannot distinguish
@@ -332,7 +334,7 @@ static void macvlan_multicast_rx(const struct macvlan_port *port,
 		 */
 		macvlan_broadcast(skb, port, NULL,
 				  MACVLAN_MODE_VEPA |
-				  MACVLAN_MODE_BRIDGE);
+				  MACVLAN_MODE_BRIDGE, false);
 }
 
 static void macvlan_process_broadcast(struct work_struct *w)
@@ -705,7 +707,8 @@ static int macvlan_queue_xmit(struct sk_buff *skb, struct net_device *dev)
 		/* send to other bridge ports directly */
 		if (is_multicast_ether_addr(eth->h_dest)) {
 			skb_reset_mac_header(skb);
-			macvlan_broadcast(skb, port, dev, MACVLAN_MODE_BRIDGE);
+			macvlan_broadcast(skb, port, dev, MACVLAN_MODE_BRIDGE,
+					  false);
 			if (to_host)
 				macvlan_hb_copy_to_host(skb, vlan);
 			goto xmit_world;
