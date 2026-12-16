@@ -24,6 +24,8 @@ ALL_TESTS="
 	hb_flag
 	hb_flag_mode
 	hb_flag_perm
+	hb_hook
+	hb_hook_teardown
 "
 
 HELPER="$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/macvlan_hostbridge.py"
@@ -124,6 +126,29 @@ check_errno()
 
 	[ "$got" -eq "$want" ]
 	check_err $? "$what: status $got, expected $want"
+}
+
+# hook_count NS DEV: number of macvlan egress hooks on DEV.
+hook_count()
+{
+	local ns=$1; shift
+	local dev=$1; shift
+
+	ip netns exec "$ns" nft list hooks netdev device "$dev" |
+		grep -c macvlan_hb_egress
+}
+
+# check_hooks NS DEV WANT
+check_hooks()
+{
+	local ns=$1; shift
+	local dev=$1; shift
+	local want=$1; shift
+	local got
+
+	got=$(hook_count "$ns" "$dev")
+	[ "$got" = "$want" ]
+	check_err $? "$dev has $got macvlan hooks, expected $want"
 }
 
 userns_entered()
@@ -332,6 +357,65 @@ hb_flag_perm()
 	check_err $? "cannot enable as lower device admin"
 	nsenter -t "$pid" -U -n python3 "$helper" set g5 0
 	check_err $? "cannot disable from the child's user namespace"
+
+	log_test "$name"
+}
+
+hb_hook()
+{
+	local name="Hostbridge children share one egress hook"
+
+	RET=0
+	hb_supported "$name" || return 0
+	if ! ip netns exec "$NS_HOST" nft list hooks &> /dev/null; then
+		log_test_skip "$name" "nft cannot list hooks"
+		return 0
+	fi
+
+	check_hooks "$NS_HOST" up0 0
+	hb_enable g1 g2
+	check_hooks "$NS_HOST" up0 1
+	hb_set g1 off
+	check_hooks "$NS_HOST" up0 1
+	hb_set g2 off
+	check_hooks "$NS_HOST" up0 0
+
+	nl "$NS_HOST" add t0 up0 macvtap bridge "$HOSTBRIDGE"
+	check_hooks "$NS_HOST" up0 1
+	ip -n "$NS_HOST" link del t0
+	check_hooks "$NS_HOST" up0 0
+
+	log_test "$name"
+}
+
+hb_hook_teardown()
+{
+	local name="Hostbridge hook follows the lower device"
+
+	RET=0
+	hb_supported "$name" || return 0
+	if ! ip netns exec "$NS_HOST" nft list hooks &> /dev/null; then
+		log_test_skip "$name" "nft cannot list hooks"
+		return 0
+	fi
+
+	setup_ns NS_TMP
+	defer cleanup_ns "$NS_TMP"
+	ip -n "$NS_HOST" link add d0 up type dummy
+	nl "$NS_HOST" add t0 d0 macvlan bridge "$HOSTBRIDGE"
+	ip -n "$NS_HOST" link set t0 up
+
+	ip -n "$NS_HOST" link set d0 netns "$NS_TMP"
+	check_err $? "cannot move the lower device"
+	check_hooks "$NS_TMP" d0 1
+	nl "$NS_HOST" set t0 0
+	check_hooks "$NS_TMP" d0 0
+	nl "$NS_HOST" set t0 "$HOSTBRIDGE"
+	check_hooks "$NS_TMP" d0 1
+
+	ip -n "$NS_TMP" link del d0
+	ip -n "$NS_HOST" link show t0 &> /dev/null
+	check_fail $? "t0 survived its lower device"
 
 	log_test "$name"
 }
