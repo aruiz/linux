@@ -478,10 +478,53 @@ static bool macvlan_port_hb(const struct macvlan_port *port)
 	       READ_ONCE(port->hb_count);
 }
 
+/* Hand a host frame to a child the way a NIC would put it on the wire. */
+static void macvlan_hb_deliver(struct sk_buff *skb,
+			       const struct macvlan_dev *vlan)
+{
+	unsigned int len = skb->len;
+	int ret;
+
+	skb_tx_timestamp(skb);
+	if (dev_nit_active_rcu(vlan->lowerdev))
+		dev_queue_xmit_nit(skb, vlan->lowerdev);
+	/* A child that stops reading must not pin host socket memory. */
+	skb_orphan(skb);
+
+	ret = dev_forward_skb(vlan->dev, skb);
+	macvlan_count_rx(vlan, len, ret == NET_RX_SUCCESS, false);
+}
+
 static unsigned int macvlan_hb_egress(void *priv, struct sk_buff *skb,
 				      const struct nf_hook_state *state)
 {
-	return NF_ACCEPT;
+	struct macvlan_port *port = priv;
+	const struct ethhdr *eth;
+	struct macvlan_dev *vlan;
+
+	if (unlikely(skb_vlan_tag_present(skb) ||
+		     !pskb_may_pull(skb, ETH_HLEN)))
+		return NF_ACCEPT;
+
+	/* Children cannot use this source, see macvlan_queue_xmit(). */
+	eth = eth_hdr(skb);
+	if (eth_type_vlan(eth->h_proto) ||
+	    !ether_addr_equal_64bits(eth->h_source, port->dev->dev_addr))
+		return NF_ACCEPT;
+
+	if (is_multicast_ether_addr(eth->h_dest)) {
+		if (!is_link_local_ether_addr(eth->h_dest))
+			macvlan_broadcast(skb, port, NULL, MACVLAN_MODE_BRIDGE,
+					  true);
+		return NF_ACCEPT;
+	}
+
+	vlan = macvlan_hash_lookup(port, eth->h_dest);
+	if (!vlan || !macvlan_hostbridge(vlan))
+		return NF_ACCEPT;
+
+	macvlan_hb_deliver(skb, vlan);
+	return NF_STOLEN;
 }
 
 /* Hostbridge children share one egress hook on the lower device. */
