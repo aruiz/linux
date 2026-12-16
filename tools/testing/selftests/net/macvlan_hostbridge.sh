@@ -26,6 +26,8 @@ ALL_TESTS="
 	hb_flag_perm
 	hb_hook
 	hb_hook_teardown
+	hb_spoof
+	hb_lower_addr
 "
 
 HELPER="$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/macvlan_hostbridge.py"
@@ -416,6 +418,40 @@ hb_hook_teardown()
 	ip -n "$NS_TMP" link del d0
 	ip -n "$NS_HOST" link show t0 &> /dev/null
 	check_fail $? "t0 survived its lower device"
+
+	log_test "$name"
+}
+
+hb_spoof()
+{
+	local name="Children cannot send as the lower device"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	count_start "$PROTO" "src_mac ${MAC[up0]}" lan0
+	hb_enable g1
+	send g4 "$BCAST" "${MAC[up0]}"
+	count_check lan0=0
+
+	hb_set g1 off
+	send g4 "$BCAST" "${MAC[up0]}"
+	count_check lan0=1
+
+	log_test "$name"
+}
+
+hb_lower_addr()
+{
+	local name="Lower device cannot take a hostbridge child's address"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	hb_enable g1
+	ip -n "$NS_HOST" link set up0 address "${MAC[g1]}" 2> /dev/null
+	check_fail $? "lower device took g1's address"
+	ip -n "$NS_HOST" link set up0 address "${MAC[up0]}"
 
 	log_test "$name"
 }

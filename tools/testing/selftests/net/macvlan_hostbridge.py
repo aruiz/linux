@@ -10,6 +10,7 @@
 Netlink errors are printed and returned as the exit status (errno).
 """
 
+import errno
 import os
 import socket
 import struct
@@ -105,7 +106,12 @@ def cmd_send(dev, dst, src, proto):
     frame = mac(dst) + mac(src) + struct.pack("!H", int(proto, 0)) + bytes(46)
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW) as sock:
         sock.bind((dev, 0))
-        sock.send(frame)
+        try:
+            sock.send(frame)
+        except OSError as e:
+            # Dropped on transmit, which some tests expect.
+            if e.errno != errno.ENOBUFS:
+                raise
 
 
 def cmd_add(name, link, kind, mode, flags, addr=None):
