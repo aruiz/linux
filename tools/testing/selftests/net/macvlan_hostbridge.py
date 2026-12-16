@@ -2,16 +2,103 @@
 # SPDX-License-Identifier: GPL-2.0
 """Helpers for macvlan_hostbridge.sh.
 
-  send DEV DST SRC PROTO   transmit one raw Ethernet frame on DEV
+  send DEV DST SRC PROTO              transmit one raw Ethernet frame on DEV
+  add NAME LINK KIND MODE FLAGS [MAC] create a macvlan/macvtap
+  set DEV FLAGS [MODE]                change IFLA_MACVLAN_FLAGS (and mode)
+  flags DEV                           print IFLA_MACVLAN_FLAGS
+
+Netlink errors are printed and returned as the exit status (errno).
 """
 
+import os
 import socket
 import struct
 import sys
 
+SOL_NETLINK = 270
+NETLINK_EXT_ACK = 11
+NLMSG_ERROR = 2
+NLMSGERR_ATTR_MSG = 1
+NLM_F_REQUEST = 0x1
+NLM_F_ACK = 0x4
+NLM_F_CAPPED = 0x100
+NLM_F_EXCL = 0x200
+NLM_F_CREATE = 0x400
+NLA_F_NESTED = 0x8000
+RTM_NEWLINK = 16
+RTM_GETLINK = 18
+IFLA_ADDRESS = 1
+IFLA_IFNAME = 3
+IFLA_LINK = 5
+IFLA_LINKINFO = 18
+IFLA_INFO_KIND = 1
+IFLA_INFO_DATA = 2
+IFLA_MACVLAN_MODE = 1
+IFLA_MACVLAN_FLAGS = 2
+MODES = {"private": 1, "vepa": 2, "bridge": 4, "passthru": 8, "source": 16}
+
 
 def mac(text):
     return bytes.fromhex(text.replace(":", ""))
+
+
+def nla(atype, data):
+    length = 4 + len(data)
+    return struct.pack("=HH", length, atype) + data + bytes(-length % 4)
+
+
+def nla_parse(buf):
+    attrs = {}
+    while len(buf) >= 4:
+        length, atype = struct.unpack_from("=HH", buf)
+        if length < 4:
+            break
+        attrs[atype & ~NLA_F_NESTED] = buf[4:length]
+        buf = buf[(length + 3) & ~3:]
+    return attrs
+
+
+def rtnl(msg_type, flags, ifindex, attrs=b""):
+    body = struct.pack("=BxHiII", socket.AF_UNSPEC, 0, ifindex, 0, 0) + attrs
+    msg = struct.pack("=IHHII", 16 + len(body), msg_type,
+                      NLM_F_REQUEST | flags, 1, 0) + body
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW,
+                       socket.NETLINK_ROUTE) as sock:
+        sock.setsockopt(SOL_NETLINK, NETLINK_EXT_ACK, 1)
+        sock.send(msg)
+        reply = sock.recv(65536)
+
+    _, rtype, rflags = struct.unpack_from("=IHH", reply)
+    if rtype != NLMSG_ERROR:
+        return reply[32:]
+    err = -struct.unpack_from("=i", reply, 16)[0]
+    if err:
+        tlvs = 36 if rflags & NLM_F_CAPPED else 20 + len(msg)
+        text = nla_parse(reply[tlvs:]).get(NLMSGERR_ATTR_MSG, b"")
+        text = text.rstrip(b"\0").decode()
+        print(f"{os.strerror(err)}{': ' + text if text else ''}",
+              file=sys.stderr)
+        sys.exit(err)
+    return None
+
+
+def linkinfo(kind, mode, flags):
+    data = b""
+    if mode:
+        data += nla(IFLA_MACVLAN_MODE, struct.pack("=I", MODES[mode]))
+    data += nla(IFLA_MACVLAN_FLAGS, struct.pack("=H", int(flags, 0)))
+    info = nla(IFLA_INFO_KIND, kind.encode() + b"\0")
+    info += nla(IFLA_INFO_DATA | NLA_F_NESTED, data)
+    return nla(IFLA_LINKINFO | NLA_F_NESTED, info)
+
+
+def link_info(dev):
+    reply = rtnl(RTM_GETLINK, 0, socket.if_nametoindex(dev))
+    info = nla_parse(nla_parse(reply)[IFLA_LINKINFO])
+    data = nla_parse(info.get(IFLA_INFO_DATA, b""))
+    kind = info[IFLA_INFO_KIND].rstrip(b"\0").decode()
+    flags = struct.unpack("=H", data[IFLA_MACVLAN_FLAGS][:2])[0]
+    return kind, flags
 
 
 def cmd_send(dev, dst, src, proto):
@@ -21,9 +108,31 @@ def cmd_send(dev, dst, src, proto):
         sock.send(frame)
 
 
+def cmd_add(name, link, kind, mode, flags, addr=None):
+    attrs = nla(IFLA_IFNAME, name.encode() + b"\0")
+    attrs += nla(IFLA_LINK, struct.pack("=I", socket.if_nametoindex(link)))
+    if addr:
+        attrs += nla(IFLA_ADDRESS, mac(addr))
+    attrs += linkinfo(kind, mode, flags)
+    rtnl(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK, 0, attrs)
+
+
+def cmd_set(dev, flags, mode=None):
+    kind, _ = link_info(dev)
+    rtnl(RTM_NEWLINK, NLM_F_ACK, socket.if_nametoindex(dev),
+         linkinfo(kind, mode, flags))
+
+
+def cmd_flags(dev):
+    print(link_info(dev)[1])
+
+
 def main():
     cmds = {
         "send": cmd_send,
+        "add": cmd_add,
+        "set": cmd_set,
+        "flags": cmd_flags,
     }
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         sys.exit(__doc__)

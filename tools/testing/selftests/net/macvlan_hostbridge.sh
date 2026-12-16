@@ -1,7 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
 #
-# Test switching between macvlan bridge-mode children and the lower device.
+# Test switching between macvlan bridge-mode children and the lower device,
+# with and without MACVLAN_FLAG_HOSTBRIDGE.
 #
 #   NS_LAN                      NS_HOST
 #   lan0 192.0.2.1 <-- veth --> up0 192.0.2.2 (lower device)
@@ -20,11 +21,16 @@ ALL_TESTS="
 	bridge_peers
 	host_isolated
 	bcast_baseline
+	hb_flag
+	hb_flag_mode
+	hb_flag_perm
 "
 
 HELPER="$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/macvlan_hostbridge.py"
 PROTO=0x88b5	# IEEE local experimental ethertype
 BCAST=ff:ff:ff:ff:ff:ff
+HOSTBRIDGE=4	# MACVLAN_FLAG_HOSTBRIDGE
+HB_SUPPORTED=no
 
 declare -A MAC=(
 	[lan0]=02:00:00:00:00:01 [up0]=02:00:00:00:00:02
@@ -70,6 +76,61 @@ send()
 
 	ip netns exec "${NSOF[$dev]}" \
 		python3 "$HELPER" send "$dev" "$dst" "$src" "$proto"
+}
+
+# nl NS ARGS...: run a netlink command of the helper in NS.
+nl()
+{
+	local ns=$1; shift
+
+	ip netns exec "$ns" python3 "$HELPER" "$@"
+}
+
+# hb_set DEV on|off
+hb_set()
+{
+	local dev=$1; shift
+	local flags=0
+
+	[ "$1" = on ] && flags=$HOSTBRIDGE
+	nl "${NSOF[$dev]}" set "$dev" "$flags"
+}
+
+# hb_enable DEV...: enable hostbridge until the end of the test.
+hb_enable()
+{
+	local dev
+
+	for dev in "$@"; do
+		hb_set "$dev" on || return
+		defer hb_set "$dev" off
+	done
+}
+
+# hb_supported TEST_NAME: log a skip if the kernel lacks hostbridge.
+hb_supported()
+{
+	[ "$HB_SUPPORTED" = yes ] && return 0
+	log_test_skip "$1" "kernel lacks MACVLAN_FLAG_HOSTBRIDGE"
+	return 1
+}
+
+# check_errno WANT STATUS WHAT
+check_errno()
+{
+	local want=$1; shift
+	local got=$1; shift
+	local what=$1; shift
+
+	[ "$got" -eq "$want" ]
+	check_err $? "$what: status $got, expected $want"
+}
+
+userns_entered()
+{
+	local pid=$1; shift
+
+	[ "$(readlink "/proc/$pid/ns/user")" != "$(readlink /proc/self/ns/user)" ]
 }
 
 # count_start PROTO MATCH DEV...: count frames matching the flower
@@ -140,6 +201,11 @@ setup_prepare()
 		ip -n "${NSOF[$dev]}" addr add "${IP6[$dev]}/64" dev "$dev" nodad
 		ip -n "${NSOF[$dev]}" link set "$dev" up
 	done
+
+	if hb_set g1 on 2> /dev/null; then
+		HB_SUPPORTED=yes
+		hb_set g1 off
+	fi
 }
 
 lan_reach()
@@ -189,6 +255,85 @@ bcast_baseline()
 	count_check g1=0 g2=1 g3=1 g4=0 up0=0 lan0=1
 
 	log_test "Broadcast from a bridge child reaches bridge peers and LAN"
+}
+
+hb_flag()
+{
+	local name="hostbridge flag can be set and cleared"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	hb_enable g1
+	check_err $? "cannot enable hostbridge on g1"
+	[ "$(nl "$NS_G1" flags g1)" = "$HOSTBRIDGE" ]
+	check_err $? "hostbridge not reported"
+
+	hb_set g1 off
+	check_err $? "cannot disable hostbridge on g1"
+	[ "$(nl "$NS_G1" flags g1)" = 0 ]
+	check_err $? "hostbridge still reported"
+
+	log_test "$name"
+}
+
+hb_flag_mode()
+{
+	local name="hostbridge requires bridge mode"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	nl "$NS_HOST" add t0 up0 macvlan vepa "$HOSTBRIDGE" 2> /dev/null
+	check_errno 22 $? "creating a vepa child"
+	nl "$NS_G4" set g4 "$HOSTBRIDGE" 2> /dev/null
+	check_errno 22 $? "enabling on a private child"
+
+	nl "$NS_HOST" add t0 up0 macvlan bridge "$HOSTBRIDGE"
+	check_err $? "cannot create a bridge macvlan with hostbridge"
+	defer ip -n "$NS_HOST" link del t0
+	nl "$NS_HOST" add t1 up0 macvtap bridge "$HOSTBRIDGE"
+	check_err $? "cannot create a bridge macvtap with hostbridge"
+	defer ip -n "$NS_HOST" link del t1
+
+	nl "$NS_HOST" set t0 "$HOSTBRIDGE" vepa 2> /dev/null
+	check_errno 22 $? "leaving bridge mode"
+	nl "$NS_HOST" set t0 0 vepa
+	check_err $? "cannot clear hostbridge and leave bridge mode together"
+
+	log_test "$name"
+}
+
+hb_flag_perm()
+{
+	local name="Enabling hostbridge requires lower device admin"
+	local helper pid
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	# The child user namespace may not be able to read $HELPER.
+	helper=$(mktemp)
+	defer rm -f "$helper"
+	cp "$HELPER" "$helper"
+	chmod 644 "$helper"
+
+	ip -n "$NS_HOST" link add g5 link up0 type macvlan mode bridge
+	unshare -Urn sleep 60 &
+	pid=$!
+	defer kill_process "$pid"
+	slowwait 5 userns_entered "$pid"
+	ip -n "$NS_HOST" link set g5 netns "$pid"
+
+	nsenter -t "$pid" -U -n python3 "$helper" set g5 "$HOSTBRIDGE" \
+		2> /dev/null
+	check_errno 1 $? "enabling from the child's user namespace"
+	nsenter -t "$pid" -n python3 "$helper" set g5 "$HOSTBRIDGE"
+	check_err $? "cannot enable as lower device admin"
+	nsenter -t "$pid" -U -n python3 "$helper" set g5 0
+	check_err $? "cannot disable from the child's user namespace"
+
+	log_test "$name"
 }
 
 require_command jq
