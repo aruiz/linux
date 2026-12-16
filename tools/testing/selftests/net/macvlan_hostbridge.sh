@@ -33,11 +33,18 @@ ALL_TESTS="
 	hb_to_host_foreign
 	hb_to_host_lldp
 	hb_to_host_ordinary
+	hb_from_host
+	hb_from_host_bcast
+	hb_from_host_mcast
+	hb_ping
+	hb_tcp
+	hb_nft
 "
 
 HELPER="$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/macvlan_hostbridge.py"
 PROTO=0x88b5	# IEEE local experimental ethertype
 BCAST=ff:ff:ff:ff:ff:ff
+MCAST=01:00:5e:01:01:01
 LLDP=01:80:c2:00:00:0e
 HOSTBRIDGE=4	# MACVLAN_FLAG_HOSTBRIDGE
 HB_SUPPORTED=no
@@ -86,6 +93,26 @@ send()
 
 	ip netns exec "${NSOF[$dev]}" \
 		python3 "$HELPER" send "$dev" "$dst" "$src" "$proto"
+}
+
+# tcp_xfer SRC DST: send 4 MB over TCP from SRC to DST.
+tcp_xfer()
+{
+	local src=$1; shift
+	local dst=$1; shift
+	local size=4000000
+	local out pid
+
+	out=$(mktemp)
+	defer rm -f "$out"
+	ip netns exec "${NSOF[$dst]}" timeout 20 \
+		python3 "$HELPER" tcp-recv "${IP4[$dst]}" 9000 > "$out" &
+	pid=$!
+	wait_local_port_listen "${NSOF[$dst]}" 9000 tcp
+	ip netns exec "${NSOF[$src]}" timeout 20 \
+		python3 "$HELPER" tcp-send "${IP4[$dst]}" 9000 "$size"
+	wait "$pid"
+	[ "$(cat "$out")" = "$size" ]
 }
 
 # nl NS ARGS...: run a netlink command of the helper in NS.
@@ -534,6 +561,137 @@ hb_to_host_ordinary()
 	hb_enable g1
 	send g3 "${MAC[up0]}" "${MAC[g3]}"
 	count_check up0=0 lan0=1
+
+	log_test "$name"
+}
+
+hb_from_host()
+{
+	local name="Host reaches hostbridge children only"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	count_start "$PROTO" "src_mac ${MAC[up0]}" g1 g3 lan0
+	hb_enable g1
+	send up0 "${MAC[g1]}" "${MAC[up0]}"
+	count_check g1=1 g3=0 lan0=0
+	send up0 "${MAC[g3]}" "${MAC[up0]}"
+	count_check g1=1 g3=0 lan0=1
+
+	log_test "$name"
+}
+
+hb_from_host_bcast()
+{
+	local name="Host broadcast reaches each receiver once"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	count_start "$PROTO" "src_mac ${MAC[up0]}" g1 g2 g3 g4 lan0
+	hb_enable g1 g2
+	send up0 "$BCAST" "${MAC[up0]}"
+	count_check g1=1 g2=1 g3=0 g4=0 lan0=1
+
+	log_test "$name"
+}
+
+hb_from_host_mcast()
+{
+	local name="Host multicast honours child filters"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	count_start "$PROTO" "src_mac ${MAC[up0]}" g1 lan0
+	hb_enable g1
+	send up0 "$MCAST" "${MAC[up0]}"
+	count_check g1=0 lan0=1
+
+	ip -n "$NS_G1" link set g1 allmulticast on
+	defer ip -n "$NS_G1" link set g1 allmulticast off
+	send up0 "$MCAST" "${MAC[up0]}"
+	count_check g1=1 lan0=2
+
+	log_test "$name"
+}
+
+hb_ping()
+{
+	local name="Host and hostbridge children ping without the wire"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	count_start ip "ip_proto icmp" lan0
+	hb_enable g1 g2
+
+	ping_ok up0 g1
+	check_err $? "host cannot reach g1"
+	ping_ok g2 up0
+	check_err $? "g2 cannot reach the host"
+	ping6_ok up0 g1
+	check_err $? "host cannot reach g1 over IPv6"
+	ping6_ok g2 up0
+	check_err $? "g2 cannot reach the host over IPv6"
+	ping_ok up0 g3
+	check_fail $? "host reached ordinary child g3"
+	count_check lan0=0
+
+	log_test "$name"
+}
+
+hb_tcp()
+{
+	local name="TCP between host and hostbridge children"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	hb_enable g1
+	tcp_xfer up0 g1
+	check_err $? "host to g1 transfer failed"
+	tcp_xfer g1 up0
+	check_err $? "g1 to host transfer failed"
+
+	log_test "$name"
+}
+
+nft_flush()
+{
+	ip netns exec "$NS_HOST" nft delete table netdev hb_test 2> /dev/null
+	return 0
+}
+
+hb_nft()
+{
+	local name="nftables egress filters host frames to children"
+
+	RET=0
+	hb_supported "$name" || return 0
+	if ! check_command nft > /dev/null; then
+		log_test_skip "$name" "nft not installed"
+		return 0
+	fi
+
+	hb_enable g1
+	ip netns exec "$NS_HOST" nft -f - <<-EOF
+		table netdev hb_test {
+			chain egress {
+				type filter hook egress device up0 priority 0;
+				ether daddr ${MAC[g1]} drop
+			}
+		}
+	EOF
+	check_err $? "cannot add the nftables egress chain"
+	defer nft_flush
+
+	ping_ok up0 g1
+	check_fail $? "host reached g1 through the drop rule"
+	ip netns exec "$NS_HOST" nft delete table netdev hb_test
+	ping_ok up0 g1
+	check_err $? "host cannot reach g1 once the rule is gone"
 
 	log_test "$name"
 }

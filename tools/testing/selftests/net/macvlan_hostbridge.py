@@ -6,6 +6,8 @@
   add NAME LINK KIND MODE FLAGS [MAC] create a macvlan/macvtap
   set DEV FLAGS [MODE]                change IFLA_MACVLAN_FLAGS (and mode)
   flags DEV                           print IFLA_MACVLAN_FLAGS
+  tcp-recv ADDR PORT                  print the bytes received on one connection
+  tcp-send ADDR PORT SIZE             send SIZE bytes over TCP
 
 Netlink errors are printed and returned as the exit status (errno).
 """
@@ -133,12 +135,29 @@ def cmd_flags(dev):
     print(link_info(dev)[1])
 
 
+def cmd_tcp_recv(addr, port):
+    total = 0
+    with socket.create_server((addr, int(port))) as srv:
+        conn, _ = srv.accept()
+        with conn:
+            while data := conn.recv(65536):
+                total += len(data)
+    print(total)
+
+
+def cmd_tcp_send(addr, port, size):
+    with socket.create_connection((addr, int(port)), timeout=10) as sock:
+        sock.sendall(bytes(int(size)))
+
+
 def main():
     cmds = {
         "send": cmd_send,
         "add": cmd_add,
         "set": cmd_set,
         "flags": cmd_flags,
+        "tcp-recv": cmd_tcp_recv,
+        "tcp-send": cmd_tcp_send,
     }
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         sys.exit(__doc__)
