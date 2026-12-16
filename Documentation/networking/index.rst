@@ -70,6 +70,7 @@ Contents:
    l2tp
    lapb-module
    mac80211-injection
+   macvlan
    mctp
    mpls-sysctl
    mptcp
