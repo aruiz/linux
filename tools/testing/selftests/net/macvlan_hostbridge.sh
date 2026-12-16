@@ -28,11 +28,17 @@ ALL_TESTS="
 	hb_hook_teardown
 	hb_spoof
 	hb_lower_addr
+	hb_to_host
+	hb_to_host_bcast
+	hb_to_host_foreign
+	hb_to_host_lldp
+	hb_to_host_ordinary
 "
 
 HELPER="$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/macvlan_hostbridge.py"
 PROTO=0x88b5	# IEEE local experimental ethertype
 BCAST=ff:ff:ff:ff:ff:ff
+LLDP=01:80:c2:00:00:0e
 HOSTBRIDGE=4	# MACVLAN_FLAG_HOSTBRIDGE
 HB_SUPPORTED=no
 
@@ -452,6 +458,82 @@ hb_lower_addr()
 	ip -n "$NS_HOST" link set up0 address "${MAC[g1]}" 2> /dev/null
 	check_fail $? "lower device took g1's address"
 	ip -n "$NS_HOST" link set up0 address "${MAC[up0]}"
+
+	log_test "$name"
+}
+
+hb_to_host()
+{
+	local name="Hostbridge child reaches the host"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	count_start "$PROTO" "src_mac ${MAC[g1]}" up0 lan0
+	hb_enable g1
+	send g1 "${MAC[up0]}" "${MAC[g1]}"
+	count_check up0=1 lan0=0
+
+	log_test "$name"
+}
+
+hb_to_host_bcast()
+{
+	local name="Hostbridge child broadcast reaches each receiver once"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	count_start "$PROTO" "src_mac ${MAC[g1]}" g1 g2 g3 g4 up0 lan0
+	hb_enable g1 g2
+	send g1 "$BCAST" "${MAC[g1]}"
+	count_check g1=0 g2=1 g3=1 g4=0 up0=1 lan0=1
+
+	log_test "$name"
+}
+
+hb_to_host_foreign()
+{
+	local name="Host ignores hostbridge frames from other addresses"
+	local other=02:00:00:00:00:99
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	count_start "$PROTO" "src_mac $other" g2 g4 up0 lan0
+	hb_enable g1
+	send g1 "$BCAST" "$other"
+	count_check g2=1 g4=0 up0=0 lan0=1
+
+	log_test "$name"
+}
+
+hb_to_host_lldp()
+{
+	local name="Host ignores link-local frames from hostbridge children"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	count_start 0x88cc "src_mac ${MAC[g1]}" up0 lan0
+	hb_enable g1
+	send g1 "$LLDP" "${MAC[g1]}" 0x88cc
+	count_check up0=0 lan0=1
+
+	log_test "$name"
+}
+
+hb_to_host_ordinary()
+{
+	local name="Ordinary children still cannot reach the host"
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	count_start "$PROTO" "src_mac ${MAC[g3]}" up0 lan0
+	hb_enable g1
+	send g3 "${MAC[up0]}" "${MAC[g3]}"
+	count_check up0=0 lan0=1
 
 	log_test "$name"
 }
