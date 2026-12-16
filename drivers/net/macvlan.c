@@ -103,6 +103,12 @@ static inline void macvlan_clear_addr_change(struct macvlan_port *port)
 	port->flags &= ~MACVLAN_F_ADDRCHANGE;
 }
 
+static bool macvlan_hostbridge(const struct macvlan_dev *vlan)
+{
+	return (READ_ONCE(vlan->flags) & MACVLAN_FLAG_HOSTBRIDGE) &&
+	       READ_ONCE(vlan->mode) == MACVLAN_MODE_BRIDGE;
+}
+
 /* Hash Ethernet address */
 static u32 macvlan_eth_hash(const unsigned char *addr)
 {
@@ -560,6 +566,20 @@ static void macvlan_hb_put(struct macvlan_dev *vlan)
 }
 #endif
 
+/* Hostbridge children only exchange untagged frames sent from their
+ * own address with the host, and no IEEE link-local ones.
+ */
+static bool macvlan_hb_from_child(const struct macvlan_dev *vlan,
+				  const struct sk_buff *skb)
+{
+	const struct ethhdr *eth = skb_eth_hdr(skb);
+
+	return macvlan_port_hb(vlan->port) && macvlan_hostbridge(vlan) &&
+	       !skb_vlan_tag_present(skb) && !eth_type_vlan(eth->h_proto) &&
+	       !is_link_local_ether_addr(eth->h_dest) &&
+	       ether_addr_equal_64bits(eth->h_source, vlan->dev->dev_addr);
+}
+
 /* called under rcu_read_lock() from netif_receive_skb */
 static rx_handler_result_t macvlan_handle_frame(struct sk_buff **pskb)
 {
@@ -586,11 +606,14 @@ static rx_handler_result_t macvlan_handle_frame(struct sk_buff **pskb)
 			return RX_HANDLER_CONSUMED;
 		*pskb = skb;
 		eth = eth_hdr(skb);
+		src = macvlan_hash_lookup(port, eth->h_source);
+		/* Host copy from macvlan_queue_xmit(), peers are served. */
+		if (src && macvlan_port_hb(port) && macvlan_hostbridge(src))
+			return RX_HANDLER_PASS;
 		if (macvlan_forward_source(skb, port, eth->h_source)) {
 			kfree_skb(skb);
 			return RX_HANDLER_CONSUMED;
 		}
-		src = macvlan_hash_lookup(port, eth->h_source);
 		if (src) {
 			enum macvlan_mode mode = READ_ONCE(src->mode);
 
@@ -650,6 +673,17 @@ out:
 	return handle_res;
 }
 
+static void macvlan_hb_copy_to_host(struct sk_buff *skb,
+				    const struct macvlan_dev *vlan)
+{
+	struct sk_buff *nskb = skb_clone(skb, GFP_ATOMIC);
+
+	if (likely(nskb))
+		dev_forward_skb(vlan->lowerdev, nskb);
+	else
+		dev_core_stats_rx_dropped_inc(vlan->lowerdev);
+}
+
 static int macvlan_queue_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	const struct macvlan_dev *vlan = netdev_priv(dev);
@@ -666,12 +700,23 @@ static int macvlan_queue_xmit(struct sk_buff *skb, struct net_device *dev)
 
 	if (READ_ONCE(vlan->mode) == MACVLAN_MODE_BRIDGE) {
 		const struct ethhdr *eth = skb_eth_hdr(skb);
+		bool to_host = macvlan_hb_from_child(vlan, skb);
 
 		/* send to other bridge ports directly */
 		if (is_multicast_ether_addr(eth->h_dest)) {
 			skb_reset_mac_header(skb);
 			macvlan_broadcast(skb, port, dev, MACVLAN_MODE_BRIDGE);
+			if (to_host)
+				macvlan_hb_copy_to_host(skb, vlan);
 			goto xmit_world;
+		}
+
+		/* deliver to the host stack on the lower device */
+		if (to_host &&
+		    ether_addr_equal_64bits(eth->h_dest,
+					    vlan->lowerdev->dev_addr)) {
+			dev_forward_skb(vlan->lowerdev, skb);
+			return NET_XMIT_SUCCESS;
 		}
 
 		dest = macvlan_hash_lookup(port, eth->h_dest);
