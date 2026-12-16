@@ -33,6 +33,7 @@
 #include <net/xfrm.h>
 #include <linux/netpoll.h>
 #include <linux/phy.h>
+#include <linux/netfilter.h>
 
 #define MACVLAN_HASH_BITS	8
 #define MACVLAN_HASH_SIZE	(1<<MACVLAN_HASH_BITS)
@@ -55,6 +56,10 @@ struct macvlan_port {
 	DECLARE_BITMAP(bc_filter, MACVLAN_MC_FILTER_SZ);
 	DECLARE_BITMAP(mc_filter, MACVLAN_MC_FILTER_SZ);
 	unsigned char           perm_addr[ETH_ALEN];
+	unsigned int		hb_count;	/* hostbridge children, RTNL */
+#if IS_ENABLED(CONFIG_MACVLAN_HOSTBRIDGE)
+	struct nf_hook_ops	hb_ops;
+#endif
 };
 
 struct macvlan_source_entry {
@@ -455,6 +460,81 @@ static bool macvlan_forward_source(struct sk_buff *skb,
 
 	return consume;
 }
+
+#if IS_ENABLED(CONFIG_MACVLAN_HOSTBRIDGE)
+static unsigned int macvlan_hb_egress(void *priv, struct sk_buff *skb,
+				      const struct nf_hook_state *state)
+{
+	return NF_ACCEPT;
+}
+
+/* Hostbridge children share one egress hook on the lower device. */
+static int macvlan_hb_get(struct macvlan_dev *vlan,
+			  struct netlink_ext_ack *extack)
+{
+	struct macvlan_port *port = vlan->port;
+	int err;
+
+	ASSERT_RTNL();
+
+	if (vlan->hb_active)
+		return 0;
+
+	if (port->hb_count) {
+		WRITE_ONCE(port->hb_count, port->hb_count + 1);
+		goto out;
+	}
+
+	port->hb_ops = (struct nf_hook_ops) {
+		.hook		= macvlan_hb_egress,
+		.pf		= NFPROTO_NETDEV,
+		.hooknum	= NF_NETDEV_EGRESS,
+		.priority	= INT_MAX,
+		.dev		= port->dev,
+		.priv		= port,
+	};
+	err = nf_register_net_hook(dev_net(port->dev), &port->hb_ops);
+	if (err) {
+		NL_SET_ERR_MSG(extack,
+			       "Cannot register the hostbridge egress hook");
+		return err;
+	}
+	WRITE_ONCE(port->hb_count, 1);
+out:
+	vlan->hb_active = true;
+	return 0;
+}
+
+static void macvlan_hb_put(struct macvlan_dev *vlan)
+{
+	struct macvlan_port *port = vlan->port;
+
+	ASSERT_RTNL();
+
+	if (!vlan->hb_active)
+		return;
+	vlan->hb_active = false;
+
+	if (port->hb_count > 1) {
+		WRITE_ONCE(port->hb_count, port->hb_count - 1);
+		return;
+	}
+
+	/* Netdev hooks follow the device across namespaces. */
+	nf_unregister_net_hook(dev_net(port->dev), &port->hb_ops);
+	WRITE_ONCE(port->hb_count, 0);
+}
+#else
+static int macvlan_hb_get(struct macvlan_dev *vlan,
+			  struct netlink_ext_ack *extack)
+{
+	return -EOPNOTSUPP;
+}
+
+static void macvlan_hb_put(struct macvlan_dev *vlan)
+{
+}
+#endif
 
 /* called under rcu_read_lock() from netif_receive_skb */
 static rx_handler_result_t macvlan_handle_frame(struct sk_buff **pskb)
@@ -988,6 +1068,7 @@ static void macvlan_uninit(struct net_device *dev)
 	free_percpu(vlan->pcpu_stats);
 
 	macvlan_flush_sources(port, vlan);
+	macvlan_hb_put(vlan);
 	port->count -= 1;
 	if (!port->count)
 		macvlan_port_destroy(port->dev);
@@ -1631,6 +1712,14 @@ int macvlan_common_newlink(struct net_device *dev,
 	if (err)
 		goto unregister_netdev;
 
+	if (vlan->flags & MACVLAN_FLAG_HOSTBRIDGE) {
+		err = macvlan_hb_get(vlan, extack);
+		if (err) {
+			netdev_upper_dev_unlink(lowerdev, dev);
+			goto unregister_netdev;
+		}
+	}
+
 	list_add_tail_rcu(&vlan->list, &port->vlans);
 	update_port_bc_queue_len(vlan->port);
 	netif_stacked_transfer_operstate(lowerdev, dev);
@@ -1709,6 +1798,12 @@ static int macvlan_changelink(struct net_device *dev,
 	if (ret)
 		return ret;
 
+	if (new_flags & MACVLAN_FLAG_HOSTBRIDGE) {
+		ret = macvlan_hb_get(vlan, extack);
+		if (ret)
+			return ret;
+	}
+
 	/* Validate mode, but don't set yet: setting flags may fail. */
 	if (data && data[IFLA_MACVLAN_MODE]) {
 		set_mode = true;
@@ -1737,6 +1832,8 @@ static int macvlan_changelink(struct net_device *dev,
 				return err;
 		}
 		WRITE_ONCE(vlan->flags, flags);
+		if (!(flags & MACVLAN_FLAG_HOSTBRIDGE))
+			macvlan_hb_put(vlan);
 	}
 
 	if (data && data[IFLA_MACVLAN_BC_QUEUE_LEN]) {

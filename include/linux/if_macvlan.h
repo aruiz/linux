@@ -32,6 +32,7 @@ struct macvlan_dev {
 	u16			flags;
 	unsigned int		macaddr_count;
 	u32			bc_queue_len_req;
+	bool			hb_active;	/* holds a port hb_count ref */
 #ifdef CONFIG_NET_POLL_CONTROLLER
 	struct netpoll		*netpoll;
 #endif
