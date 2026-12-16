@@ -462,6 +462,14 @@ static bool macvlan_forward_source(struct sk_buff *skb,
 }
 
 #if IS_ENABLED(CONFIG_MACVLAN_HOSTBRIDGE)
+static DEFINE_STATIC_KEY_FALSE(macvlan_hb_key);
+
+static bool macvlan_port_hb(const struct macvlan_port *port)
+{
+	return static_branch_unlikely(&macvlan_hb_key) &&
+	       READ_ONCE(port->hb_count);
+}
+
 static unsigned int macvlan_hb_egress(void *priv, struct sk_buff *skb,
 				      const struct nf_hook_state *state)
 {
@@ -485,6 +493,13 @@ static int macvlan_hb_get(struct macvlan_dev *vlan,
 		goto out;
 	}
 
+	/* Arm the source check in macvlan_queue_xmit() and wait for
+	 * transmissions that missed it before the hook sees frames.
+	 */
+	static_branch_inc(&macvlan_hb_key);
+	WRITE_ONCE(port->hb_count, 1);
+	synchronize_net();
+
 	port->hb_ops = (struct nf_hook_ops) {
 		.hook		= macvlan_hb_egress,
 		.pf		= NFPROTO_NETDEV,
@@ -495,11 +510,12 @@ static int macvlan_hb_get(struct macvlan_dev *vlan,
 	};
 	err = nf_register_net_hook(dev_net(port->dev), &port->hb_ops);
 	if (err) {
+		WRITE_ONCE(port->hb_count, 0);
+		static_branch_dec(&macvlan_hb_key);
 		NL_SET_ERR_MSG(extack,
 			       "Cannot register the hostbridge egress hook");
 		return err;
 	}
-	WRITE_ONCE(port->hb_count, 1);
 out:
 	vlan->hb_active = true;
 	return 0;
@@ -522,9 +538,17 @@ static void macvlan_hb_put(struct macvlan_dev *vlan)
 
 	/* Netdev hooks follow the device across namespaces. */
 	nf_unregister_net_hook(dev_net(port->dev), &port->hb_ops);
+	/* Keep the source check armed until running hooks are done. */
+	synchronize_net();
 	WRITE_ONCE(port->hb_count, 0);
+	static_branch_dec(&macvlan_hb_key);
 }
 #else
+static bool macvlan_port_hb(const struct macvlan_port *port)
+{
+	return false;
+}
+
 static int macvlan_hb_get(struct macvlan_dev *vlan,
 			  struct netlink_ext_ack *extack)
 {
@@ -631,6 +655,14 @@ static int macvlan_queue_xmit(struct sk_buff *skb, struct net_device *dev)
 	const struct macvlan_dev *vlan = netdev_priv(dev);
 	const struct macvlan_port *port = vlan->port;
 	const struct macvlan_dev *dest;
+
+	/* The hostbridge hook takes this source address for the host. */
+	if (macvlan_port_hb(port) &&
+	    ether_addr_equal_64bits(skb_eth_hdr(skb)->h_source,
+				    vlan->lowerdev->dev_addr)) {
+		kfree_skb_reason(skb, SKB_DROP_REASON_MACVLAN_HOST_SPOOF);
+		return NET_XMIT_DROP;
+	}
 
 	if (READ_ONCE(vlan->mode) == MACVLAN_MODE_BRIDGE) {
 		const struct ethhdr *eth = skb_eth_hdr(skb);
@@ -2017,6 +2049,7 @@ static int macvlan_device_event(struct notifier_block *unused,
 				unsigned long event, void *ptr)
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	struct netdev_notifier_pre_changeaddr_info *info;
 	struct macvlan_dev *vlan, *next;
 	struct macvlan_port *port;
 	LIST_HEAD(list_kill);
@@ -2073,6 +2106,13 @@ static int macvlan_device_event(struct notifier_block *unused,
 	case NETDEV_PRE_TYPE_CHANGE:
 		/* Forbid underlying device to change its type. */
 		return NOTIFY_BAD;
+
+	case NETDEV_PRE_CHANGEADDR:
+		/* Keep the hostbridge source check unambiguous. */
+		info = ptr;
+		if (port->hb_count && macvlan_hash_lookup(port, info->dev_addr))
+			return notifier_from_errno(-EADDRINUSE);
+		break;
 
 	case NETDEV_NOTIFY_PEERS:
 	case NETDEV_BONDING_FAILOVER:

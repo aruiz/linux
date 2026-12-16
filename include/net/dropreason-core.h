@@ -70,6 +70,7 @@
 	FN(QDISC_BURST_DROP)		\
 	FN(CPU_BACKLOG)			\
 	FN(MACVLAN_BROADCAST_BACKLOG)		\
+	FN(MACVLAN_HOST_SPOOF)		\
 	FN(IPVLAN_MULTICAST_BACKLOG)		\
 	FN(XDP)				\
 	FN(TC_INGRESS)			\
@@ -392,6 +393,12 @@ enum skb_drop_reason {
 	 * to macvlan broadcast queue.
 	 */
 	SKB_DROP_REASON_MACVLAN_BROADCAST_BACKLOG,
+	/**
+	 * @SKB_DROP_REASON_MACVLAN_HOST_SPOOF: a macvlan child sent a frame
+	 * from the address of its lower device, which has hostbridge
+	 * children.
+	 */
+	SKB_DROP_REASON_MACVLAN_HOST_SPOOF,
 	/**
 	 * @SKB_DROP_REASON_IPVLAN_MULTICAST_BACKLOG: failed to enqueue the skb
 	 * to ipvlan multicast queue.
