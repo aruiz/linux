@@ -1244,6 +1244,7 @@ enum macvlan_macaddr_mode {
 
 #define MACVLAN_FLAG_NOPROMISC	1
 #define MACVLAN_FLAG_NODST	2 /* skip dst macvlan if matching src macvlan */
+#define MACVLAN_FLAG_HOSTBRIDGE	4 /* bridge mode: also switch with lower dev */
 
 /* VRF section */
 enum {

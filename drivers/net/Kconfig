@@ -176,6 +176,10 @@ config MACVLAN
 	  To compile this driver as a module, choose M here: the module
 	  will be called macvlan.
 
+config MACVLAN_HOSTBRIDGE
+	def_bool y
+	depends on MACVLAN && NETFILTER_EGRESS
+
 config MACVTAP
 	tristate "MAC-VLAN based tap driver"
 	depends on MACVLAN

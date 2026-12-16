@@ -1360,10 +1360,20 @@ static int macvlan_validate(struct nlattr *tb[], struct nlattr *data[],
 		return -EPERM;
 	}
 
-	if (data[IFLA_MACVLAN_FLAGS] &&
-	    nla_get_u16(data[IFLA_MACVLAN_FLAGS]) & ~(MACVLAN_FLAG_NOPROMISC |
-						      MACVLAN_FLAG_NODST))
-		return -EINVAL;
+	if (data[IFLA_MACVLAN_FLAGS]) {
+		u16 flags = nla_get_u16(data[IFLA_MACVLAN_FLAGS]);
+
+		if (flags & ~(MACVLAN_FLAG_NOPROMISC | MACVLAN_FLAG_NODST |
+			      MACVLAN_FLAG_HOSTBRIDGE))
+			return -EINVAL;
+
+		if (!IS_ENABLED(CONFIG_MACVLAN_HOSTBRIDGE) &&
+		    flags & MACVLAN_FLAG_HOSTBRIDGE) {
+			NL_SET_ERR_MSG_ATTR(extack, data[IFLA_MACVLAN_FLAGS],
+					    "hostbridge requires CONFIG_NETFILTER_EGRESS");
+			return -EOPNOTSUPP;
+		}
+	}
 
 	if (data[IFLA_MACVLAN_MODE]) {
 		switch (nla_get_u32(data[IFLA_MACVLAN_MODE])) {
@@ -1480,6 +1490,30 @@ static int macvlan_changelink_sources(struct macvlan_dev *vlan, u32 mode,
 	return 0;
 }
 
+/* Check new @mode and @flags against the hostbridge rules. */
+static int macvlan_hb_validate(const struct macvlan_dev *vlan,
+			       enum macvlan_mode mode, u16 flags,
+			       struct netlink_ext_ack *extack)
+{
+	if (!(flags & MACVLAN_FLAG_HOSTBRIDGE))
+		return 0;
+
+	if (mode != MACVLAN_MODE_BRIDGE) {
+		NL_SET_ERR_MSG(extack, "hostbridge requires bridge mode");
+		return -EINVAL;
+	}
+
+	/* It changes how the lower device sends and receives. */
+	if (!(vlan->flags & MACVLAN_FLAG_HOSTBRIDGE) &&
+	    !rtnl_dev_link_net_capable(vlan->dev, dev_net(vlan->lowerdev))) {
+		NL_SET_ERR_MSG(extack,
+			       "Enabling hostbridge requires CAP_NET_ADMIN in the lower device network namespace");
+		return -EPERM;
+	}
+
+	return 0;
+}
+
 int macvlan_common_newlink(struct net_device *dev,
 			   struct rtnl_newlink_params *params,
 			   struct netlink_ext_ack *extack)
@@ -1551,8 +1585,14 @@ int macvlan_common_newlink(struct net_device *dev,
 	if (data && data[IFLA_MACVLAN_MODE])
 		vlan->mode = nla_get_u32(data[IFLA_MACVLAN_MODE]);
 
-	if (data && data[IFLA_MACVLAN_FLAGS])
-		vlan->flags = nla_get_u16(data[IFLA_MACVLAN_FLAGS]);
+	if (data && data[IFLA_MACVLAN_FLAGS]) {
+		u16 flags = nla_get_u16(data[IFLA_MACVLAN_FLAGS]);
+
+		err = macvlan_hb_validate(vlan, vlan->mode, flags, extack);
+		if (err)
+			goto destroy_macvlan_port;
+		vlan->flags = flags;
+	}
 
 	if (vlan->mode == MACVLAN_MODE_PASSTHRU) {
 		if (port->count) {
@@ -1645,6 +1685,8 @@ static int macvlan_changelink(struct net_device *dev,
 			      struct netlink_ext_ack *extack)
 {
 	struct macvlan_dev *vlan = netdev_priv(dev);
+	enum macvlan_mode new_mode = vlan->mode;
+	u16 new_flags = vlan->flags;
 	enum macvlan_mode mode;
 	bool set_mode = false;
 	enum macvlan_macaddr_mode macmode;
@@ -1657,6 +1699,15 @@ static int macvlan_changelink(struct net_device *dev,
 			       "Changing shared macvlan port settings requires CAP_NET_ADMIN in the lower device network namespace");
 		return -EPERM;
 	}
+
+	if (data && data[IFLA_MACVLAN_MODE])
+		new_mode = nla_get_u32(data[IFLA_MACVLAN_MODE]);
+	if (data && data[IFLA_MACVLAN_FLAGS])
+		new_flags = nla_get_u16(data[IFLA_MACVLAN_FLAGS]);
+
+	ret = macvlan_hb_validate(vlan, new_mode, new_flags, extack);
+	if (ret)
+		return ret;
 
 	/* Validate mode, but don't set yet: setting flags may fail. */
 	if (data && data[IFLA_MACVLAN_MODE]) {
