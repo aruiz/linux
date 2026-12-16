@@ -39,6 +39,7 @@ ALL_TESTS="
 	hb_ping
 	hb_tcp
 	hb_nft
+	hb_macvtap
 "
 
 HELPER="$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/macvlan_hostbridge.py"
@@ -692,6 +693,33 @@ hb_nft()
 	ip netns exec "$NS_HOST" nft delete table netdev hb_test
 	ping_ok up0 g1
 	check_err $? "host cannot reach g1 once the rule is gone"
+
+	log_test "$name"
+}
+
+hb_macvtap()
+{
+	local name="Host answers ARP through a hostbridge macvtap"
+	local addr=02:00:00:00:00:21
+	local tap
+
+	RET=0
+	hb_supported "$name" || return 0
+
+	nl "$NS_HOST" add mvt1 up0 macvtap bridge "$HOSTBRIDGE" "$addr"
+	check_err $? "cannot create the macvtap"
+	defer ip -n "$NS_HOST" link del mvt1
+	ip -n "$NS_HOST" link set mvt1 up
+
+	tap=/dev/tap$(ip -n "$NS_HOST" -j link show mvt1 | jq '.[0].ifindex')
+	if ! slowwait 5 test -c "$tap"; then
+		log_test_skip "$name" "$tap does not exist"
+		return 0
+	fi
+
+	ip netns exec "$NS_HOST" python3 "$HELPER" tap-arp "$tap" "$addr" \
+		192.0.2.21 "${IP4[up0]}"
+	check_err $? "no ARP reply from the host"
 
 	log_test "$name"
 }

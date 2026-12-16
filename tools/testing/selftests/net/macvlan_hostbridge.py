@@ -8,15 +8,18 @@
   flags DEV                           print IFLA_MACVLAN_FLAGS
   tcp-recv ADDR PORT                  print the bytes received on one connection
   tcp-send ADDR PORT SIZE             send SIZE bytes over TCP
+  tap-arp TAP MAC IP TARGET           ARP for TARGET through a macvtap device
 
 Netlink errors are printed and returned as the exit status (errno).
 """
 
 import errno
 import os
+import select
 import socket
 import struct
 import sys
+import time
 
 SOL_NETLINK = 270
 NETLINK_EXT_ACK = 11
@@ -150,6 +153,29 @@ def cmd_tcp_send(addr, port, size):
         sock.sendall(bytes(int(size)))
 
 
+def cmd_tap_arp(path, src, sip, tip):
+    vnet_hdr = bytes(10)  # struct virtio_net_hdr, on by default
+    arp = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1) + mac(src) + \
+        socket.inet_aton(sip) + bytes(6) + socket.inet_aton(tip)
+    frame = b"\xff" * 6 + mac(src) + struct.pack("!H", 0x0806) + arp
+
+    fd = os.open(path, os.O_RDWR)
+    try:
+        os.write(fd, vnet_hdr + frame)
+        deadline = time.monotonic() + 5
+        while (left := deadline - time.monotonic()) > 0:
+            if not select.select([fd], [], [], left)[0]:
+                break
+            pkt = os.read(fd, 65536)[len(vnet_hdr):]
+            if pkt[:6] == mac(src) and pkt[12:14] == b"\x08\x06" and \
+               pkt[20:22] == b"\x00\x02" and \
+               pkt[28:32] == socket.inet_aton(tip):
+                return
+    finally:
+        os.close(fd)
+    sys.exit("no ARP reply")
+
+
 def main():
     cmds = {
         "send": cmd_send,
@@ -158,6 +184,7 @@ def main():
         "flags": cmd_flags,
         "tcp-recv": cmd_tcp_recv,
         "tcp-send": cmd_tcp_send,
+        "tap-arp": cmd_tap_arp,
     }
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         sys.exit(__doc__)
